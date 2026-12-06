@@ -28,6 +28,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 
 public final class ManagerActivity extends Activity {
+    private static final List<String> PATCH_STAGES = List.of("Reading APK", "Injecting Sabicord",
+        "Checking embedded loader", "Unlocking Phoenix", "Signing installation files");
     private static final int PICK_APKS = 1;
     private static final int PICK_FOLDER = 2;
     private static final String INSTALL_STATUS = "app.sabicord.manager.INSTALL_STATUS";
@@ -73,21 +75,9 @@ public final class ManagerActivity extends Activity {
         title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         var settings = new android.widget.ImageButton(this, null, android.R.attr.borderlessButtonStyle);
-        settings.setImageResource(android.R.drawable.ic_menu_preferences);
+        settings.setImageResource(resource("settings"));
         settings.setContentDescription("Settings");
-        settings.setOnClickListener(v -> {
-            var toggle = new android.widget.Switch(this);
-            toggle.setPadding(dp(24), dp(18), dp(24), dp(18));
-            toggle.setText("Allow any Discord build");
-            toggle.setChecked(patcher.anyBuild());
-            toggle.setEnabled(!busy);
-            toggle.setOnCheckedChangeListener((button, checked) -> {
-                getSharedPreferences("manager", MODE_PRIVATE).edit().putBoolean("anyBuild", checked).apply();
-                if (files.getVisibility() == View.VISIBLE) status.setText(selectionHint());
-            });
-            new android.app.AlertDialog.Builder(this).setTitle("Settings").setView(toggle)
-                .setPositiveButton("Done", null).show();
-        });
+        settings.setOnClickListener(v -> showSettings());
         header.addView(settings, dp(48), dp(48));
         refreshButton = new android.widget.ImageButton(this, null, android.R.attr.borderlessButtonStyle);
         refreshButton.setImageResource(resource("refresh"));
@@ -232,8 +222,9 @@ public final class ManagerActivity extends Activity {
     }
 
     private void actions(Button... visible) {
+        var actions = java.util.Arrays.asList(visible);
         for (Button b : new Button[]{installedDiscord, files, update, retry, install})
-            b.setVisibility(java.util.Arrays.asList(visible).contains(b) ? View.VISIBLE : View.GONE);
+            b.setVisibility(actions.contains(b) ? View.VISIBLE : View.GONE);
     }
 
     private void message(String title, String detail) {
@@ -258,7 +249,7 @@ public final class ManagerActivity extends Activity {
     }
 
     private void patchStep(String currentStep) {
-        var stages = java.util.List.of("Reading APK", "Injecting Sabicord", "Checking embedded loader", "Signing installation files");
+        var stages = PATCH_STAGES;
         int index = stages.indexOf(currentStep);
         facts.removeAllViews();
         for (int i = 0; i < stages.size(); i++) {
@@ -270,8 +261,8 @@ public final class ManagerActivity extends Activity {
     }
 
     private String selectionHint() {
-        return patcher.anyBuild() ? "Choose a Discord APK, folder or split set. Compatibility varies by build."
-            : "Choose a folder, split APK set or single APK for Discord build 357200.";
+        return release == null ? "No loader published on GitHub Pages."
+            : "Choose an original Discord APK or complete split set for build " + release.builds + ".";
     }
 
     private void refresh() {
@@ -281,8 +272,9 @@ public final class ManagerActivity extends Activity {
         worker.execute(() -> {
             try {
                 String digest = patcher.installedDigest();
-                LoaderRelease latest = LoaderRelease.latest(getCacheDir().toPath());
+                LoaderRelease latest = LoaderRelease.latest();
                 boolean owned = latest != null && patcher.ownsInstallation();
+                boolean reusable = owned && patcher.canReuseBase(latest);
                 runOnUiThread(() -> {
                     setBusy(false);
                     release = latest;
@@ -292,9 +284,12 @@ public final class ManagerActivity extends Activity {
                     } else if (latest == null) {
                         message("Sabicord installed", "No loader published on GitHub Pages.");
                         actions();
-                    } else if (digest.equals(latest.digest)) {
+                    } else if (digest.equals(latest.digest) && (!owned || reusable)) {
                         message("Sabicord is up to date", "Latest release · " + latest.version);
                         actions();
+                    } else if (owned && !reusable) {
+                        message("Choose a Discord APK", "Select a supported original APK or complete split set for this update.");
+                        showSources();
                     } else if (owned) {
                         message("Published loader differs", "Update to the upstream release · " + latest.version);
                         actions(update);
@@ -307,6 +302,47 @@ public final class ManagerActivity extends Activity {
                 runOnUiThread(() -> { setBusy(false); message("Couldn’t check status", e.getMessage()); actions(retry); });
             }
         });
+    }
+
+    private void showSettings() {
+        var dialog = new android.app.Dialog(this);
+        var card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(20), dp(18), dp(20), dp(16));
+        card.setBackground(surface(0xff252037, 0xff494058, 16));
+
+        var title = label("Settings", 21, true);
+        title.setGravity(Gravity.START);
+        card.addView(title);
+
+        var toggle = new android.widget.Switch(this);
+        toggle.setText("Allow any Discord build");
+        toggle.setTextColor(0xfff3ebff);
+        toggle.setTextSize(15);
+        toggle.setMinHeight(dp(52));
+        toggle.setSwitchPadding(dp(16));
+        toggle.setChecked(patcher.anyBuild());
+        toggle.setEnabled(!busy);
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            getSharedPreferences("manager", MODE_PRIVATE).edit().putBoolean("anyBuild", checked).apply();
+            if (files.getVisibility() == View.VISIBLE) status.setText(selectionHint());
+        });
+        toggle.setThumbTintList(new android.content.res.ColorStateList(
+            new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+            new int[]{0xffc9a8ff, 0xffb2a5c4}));
+        toggle.setTrackTintList(new android.content.res.ColorStateList(
+            new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}},
+            new int[]{0xff744cc1, 0xff494058}));
+        card.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
+
+        var done = button(card, "Done", dialog::dismiss);
+        done.setCompoundDrawables(null, null, null, null);
+        done.setPadding(dp(16), 0, dp(16), 0);
+        dialog.setContentView(card);
+        dialog.show();
+        var window = dialog.getWindow();
+        window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setLayout(Math.min(dp(420), getResources().getDisplayMetrics().widthPixels - dp(48)), -2);
     }
 
     private Button button(LinearLayout column, String label, Runnable action) {
@@ -405,8 +441,10 @@ public final class ManagerActivity extends Activity {
         patchStep("Reading APK");
         worker.execute(() -> {
             try {
-                var patched = updating ? patcher.update(release.module) : source != null ? patcher.patchInstalled(source, release == null ? null : release.module)
-                    : patcher.patchFiles(tree == null ? selection : folderFiles(tree), release == null ? null : release.module);
+                if (release == null) throw new java.io.IOException("No Sabicord loader is published on GitHub Pages.");
+                var loader = release.download(getCacheDir().toPath());
+                var patched = updating ? patcher.update(loader, release) : source != null ? patcher.patchInstalled(source, loader, release)
+                    : patcher.patchFiles(tree == null ? selection : folderFiles(tree), loader, release);
                 // StockPatcher verifies the output signature before returning it.
                 var metadata = getPackageManager().getPackageArchiveInfo(patched.get(0).getPath(), 0);
                 if (metadata == null) throw new java.io.IOException("Cannot read the patched APK package name.");

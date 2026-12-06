@@ -88,23 +88,23 @@ final class StockPatcher {
         return apps;
     }
 
-    List<File> patchInstalled(android.content.pm.ApplicationInfo app, Path module) throws Exception {
+    List<File> patchInstalled(android.content.pm.ApplicationInfo app, Path module, LoaderRelease release) throws Exception {
         var paths = new ArrayList<Path>();
         paths.add(Path.of(app.sourceDir));
         if (app.splitSourceDirs != null) for (String split : app.splitSourceDirs) paths.add(Path.of(split));
-        return stage(paths.size(), null, module, paths);
+        return stage(paths.size(), null, module, paths, false, release);
     }
 
-    List<File> update(Path module) throws Exception {
+    List<File> update(Path module, LoaderRelease release) throws Exception {
         var app = context.getPackageManager().getApplicationInfo(DISCORD, 0);
         try (var zip = new ZipFile(app.sourceDir)) {
             var original = zip.getEntry("assets/lspatch/origin.apk");
             if (original == null || zip.getEntry(MODULE) == null) throw new IOException("Cannot locate the original Discord APK.");
-            return stage(1, index -> zip.getInputStream(original), module, List.of(), true);
+            return stage(1, index -> zip.getInputStream(original), module, List.of(), true, release);
         }
     }
 
-    List<File> patchFiles(List<Uri> files, Path module) throws Exception {
+    List<File> patchFiles(List<Uri> files, Path module, LoaderRelease release) throws Exception {
         if (files.size() == 1) {
             var archive = Files.createTempFile(context.getCacheDir().toPath(), "selection-", ".zip");
             try {
@@ -114,14 +114,14 @@ final class StockPatcher {
                 }
                 try (var zip = new ZipFile(archive.toFile())) {
                     if (zip.getEntry("AndroidManifest.xml") != null)
-                        return stage(1, null, module, List.of(archive));
+                        return stage(1, null, module, List.of(archive), false, release);
                     var entries = zip.stream().filter(e -> !e.isDirectory() && e.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".apk"))
                         .limit(MAX_APKS + 1).collect(java.util.stream.Collectors.toList());
-                    return stage(entries.size(), index -> zip.getInputStream(entries.get(index)), module);
+                    return stage(entries.size(), index -> zip.getInputStream(entries.get(index)), module, List.of(), false, release);
                 }
             } finally { Files.deleteIfExists(archive); }
         }
-        return stage(files.size(), index -> context.getContentResolver().openInputStream(files.get(index)), module);
+        return stage(files.size(), index -> context.getContentResolver().openInputStream(files.get(index)), module, List.of(), false, release);
     }
 
     private interface Input { InputStream open(int index) throws IOException; }
@@ -146,16 +146,37 @@ final class StockPatcher {
         throw new IOException("Missing APK manifest.");
     }
 
-    private List<File> stage(int count, Input sources, Path releaseModule) throws Exception {
-        return stage(count, sources, releaseModule, List.of());
+    private static boolean containsArm64Phoenix(Path apk) throws IOException {
+        try (var zip = new ZipFile(apk.toFile())) {
+            return zip.getEntry("lib/arm64-v8a/liblibdiscord_wasm_host.so") != null;
+        }
     }
 
-    private List<File> stage(int count, Input sources, Path releaseModule, List<Path> staged) throws Exception {
-        return stage(count, sources, releaseModule, staged, false);
+    private static boolean anyArm64Phoenix(java.util.Collection<Path> apks) throws IOException {
+        for (var apk : apks) if (containsArm64Phoenix(apk)) return true;
+        return false;
     }
 
-    private List<File> stage(int count, Input sources, Path releaseModule, List<Path> staged, boolean updating) throws Exception {
-        boolean any = anyBuild();
+    private static boolean installedArm64Phoenix(android.content.pm.ApplicationInfo app) throws IOException {
+        if (containsArm64Phoenix(Path.of(app.sourceDir))) return true;
+        if (app.splitSourceDirs != null) for (String split : app.splitSourceDirs) {
+            if (containsArm64Phoenix(Path.of(split))) return true;
+        }
+        return false;
+    }
+
+    boolean canReuseBase(LoaderRelease release) throws Exception {
+        var app = context.getPackageManager().getPackageInfo(DISCORD, 0);
+        if (!release.supports(app.getLongVersionCode())) return false;
+        if (release.requiresPhoenixArm64(app.getLongVersionCode()) && !installedArm64Phoenix(app.applicationInfo)) return false;
+        try (var zip = new ZipFile(app.applicationInfo.sourceDir)) {
+            return zip.getEntry("assets/lspatch/origin.apk") != null;
+        }
+    }
+
+    private List<File> stage(int count, Input sources, Path releaseModule, List<Path> staged,
+                             boolean updating, LoaderRelease release) throws Exception {
+        boolean any = anyBuild() || release.builds.length() != 1 || !release.supports(BUILD);
         if (count < 1 || count > MAX_APKS) throw new IOException("Choose one APK or one complete split set.");
         if (!any && count != 1 && count != 4) throw new IOException("Choose one standalone APK or all four pinned splits.");
         var work = Files.createTempDirectory(context.getCacheDir().toPath(), "patch-");
@@ -200,15 +221,22 @@ final class StockPatcher {
             }
             var metadata = context.getPackageManager().getPackageArchiveInfo(base.toString(), 0);
             if (metadata == null || !DISCORD_PACKAGES.contains(metadata.packageName)) throw new IOException("Choose a Discord APK.");
-            if (!any && metadata.getLongVersionCode() != BUILD) {
-                throw new IOException("Enable Allow any Discord build in Settings to test this version.");
+            if (!release.supports(metadata.getLongVersionCode())) {
+                throw new IOException("This Discord build is not supported by the published loader.");
+            }
+            boolean x86Host = android.os.Build.SUPPORTED_ABIS[0].equals("x86_64");
+            boolean arm64Set = updating ? installedArm64Phoenix(context.getPackageManager().getApplicationInfo(DISCORD, 0))
+                : containsArm64Phoenix(base) || anyArm64Phoenix(files.values());
+            boolean phoenixArm64 = release.requiresPhoenixArm64(metadata.getLongVersionCode());
+            if (phoenixArm64 && !arm64Set && !anyBuild()) {
+                throw new IOException("Phoenix requires the ARM64 APK or config.arm64_v8a.apk in your split set.");
             }
             if (count == 1 && !updating) try (var zip = new ZipFile(base.toFile())) {
                 if (zip.stream().noneMatch(entry -> entry.getName().matches("lib/(arm64-v8a|x86_64)/.+\\.so"))) {
                     throw new IOException("This APK needs its native-library and resource splits.");
                 }
             }
-            boolean testFile = any && count == 1 && metadata.getLongVersionCode() == 358200 && TEST_APK.equals(digest(base));
+            boolean testFile = anyBuild() && count == 1 && metadata.getLongVersionCode() == 358200 && TEST_APK.equals(digest(base));
             verify(base, testFile ? TEST_CERT : DISCORD_CERT);
             report.accept("Injecting Sabicord");
             var module = releaseModule == null ? work.resolve("module.apk") : releaseModule;
@@ -216,14 +244,9 @@ final class StockPatcher {
             var scratch = Files.createDirectory(work.resolve("lspatch"));
             var spec = new PatchSpec.Builder().apk(base.toFile()).module(module.toFile()).sigBypassLevel(0)
                 .outputDir(scratch.toFile());
-            if (count == 1 && android.os.Build.SUPPORTED_ABIS[0].equals("x86_64")) {
-                try (var zip = new ZipFile(base.toFile())) {
-                    boolean arm = zip.stream().anyMatch(e -> e.getName().startsWith("lib/arm64-v8a/"));
-                    boolean x86 = zip.stream().anyMatch(e -> e.getName().startsWith("lib/x86_64/"));
-                    if (arm && !x86) {
-                        spec.manifestOverrides(org.lsposed.patch.ManifestOverrides.builder().extractNativeLibs(true).build());
-                    }
-                }
+            // ARM64 native translation on an x86 emulator requires extracted libraries.
+            if (x86Host && arm64Set) {
+                spec.manifestOverrides(org.lsposed.patch.ManifestOverrides.builder().extractNativeLibs(true).build());
             }
             var errors = new ArrayList<String>();
             var patched = new ApkPatcher(new Logger() {
@@ -242,14 +265,33 @@ final class StockPatcher {
             }
 
             var signer = installationSigner();
-            report.accept("Signing installation files");
             String certificate = hex(MessageDigest.getInstance("SHA-256").digest(signer.getCertificates().get(0).getEncoded()));
             var output = Files.createDirectory(work.resolve("signed"));
             var result = new ArrayList<File>();
             var patchedBase = patched.get(0).toPath();
-            verify(patchedBase, certificate);
-            result.add(Files.move(patchedBase, output.resolve("base.apk")).toFile());
+            report.accept("Unlocking Phoenix");
+            var gates = PhoenixAccess.unlock(patchedBase);
+            for (var split : files.values()) {
+                for (var gate : PhoenixAccess.unlock(split).entrySet()) {
+                    gates.merge(gate.getKey(), gate.getValue(), PhoenixAccess::mergeOutcome);
+                }
+            }
+            for (var gate : gates.entrySet()) {
+                if (gate.getValue() == PhoenixAccess.Gate.UNSUPPORTED) warnGate(gate.getKey());
+            }
+            boolean clientOpened = gates.containsValue(PhoenixAccess.Gate.OPENED);
+            boolean openClient = clientOpened || gates.containsValue(PhoenixAccess.Gate.ALREADY_OPEN);
+            report.accept("Signing installation files");
+            if (clientOpened) {
+                result.add(sign(patchedBase, output.resolve("base.apk"), signer, certificate));
+            } else {
+                verify(patchedBase, certificate);
+                result.add(Files.move(patchedBase, output.resolve("base.apk")).toFile());
+            }
             for (var split : files.entrySet()) {
+                // A split whose client could not be unlocked would still gate Phoenix on the ABIs that load it, so it
+                // is left out while another unlocked ABI remains available for this device.
+                if (openClient && unpatched(split.getKey(), gates)) continue;
                 result.add(sign(split.getValue(), output.resolve(split.getKey()), signer, certificate));
             }
             complete = true;
@@ -260,6 +302,26 @@ final class StockPatcher {
             com.android.tools.build.apkzlib.zip.NestedLinkBatch.clear();
             if (!complete) clear(work);
         }
+    }
+
+    private static void warnGate(String abi) {
+        android.util.Log.w("SabicordManager", "Phoenix's account gate was not recognised in the " + abi + " client");
+    }
+
+    /** Whether this split carries an ABI whose client library could not be unlocked. */
+    private static boolean unpatched(String split, Map<String, PhoenixAccess.Gate> gates) {
+        String abi = abi(split);
+        return abi != null && gates.get(abi) == PhoenixAccess.Gate.UNSUPPORTED;
+    }
+
+    private static String abi(String split) {
+        if (split == null || !split.startsWith("split-config.") || !split.endsWith(".apk")) return null;
+        String name = split.substring("split-config.".length(), split.length() - ".apk".length());
+        if ("arm64_v8a".equals(name)) return "arm64-v8a";
+        if ("armeabi_v7a".equals(name)) return "armeabi-v7a";
+        if ("x86_64".equals(name)) return "x86_64";
+        if ("x86".equals(name)) return "x86";
+        return null;
     }
 
     private static File sign(Path input, Path output, ApkSigner.SignerConfig signer, String certificate) throws Exception {
