@@ -1,0 +1,89 @@
+name: Release Manager APK
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: manager-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check release tag
+        run: |
+          if ($env:GITHUB_REF -notmatch '^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$') {
+            throw 'Run this workflow against a version tag, for example v0.1.0-beta.1'
+          }
+          "MANAGER_VERSION=$($Matches[1])" >> $env:GITHUB_ENV
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch main' }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag must belong to main' }
+      - name: Check signing configuration
+        env:
+          MANAGER_SIGNING_KEY_BASE64: ${{ secrets.MANAGER_SIGNING_KEY_BASE64 }}
+          MANAGER_SIGNING_PASSWORD: ${{ secrets.MANAGER_SIGNING_PASSWORD }}
+        run: |
+          if (!$env:MANAGER_SIGNING_KEY_BASE64 -or !$env:MANAGER_SIGNING_PASSWORD) {
+            throw 'Add MANAGER_SIGNING_KEY_BASE64 and MANAGER_SIGNING_PASSWORD repository secrets before releasing'
+          }
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25.0.2'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Android tools and download release inputs
+        run: |
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-36' 'build-tools;36.1.0'
+          if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
+          New-Item -ItemType Directory build/inputs | Out-Null
+          Invoke-WebRequest 'https://github.com/JingMatrix/LSPatch/releases/download/v1.2/lspatch-v1.2-487-release.jar' -OutFile build/inputs/lspatch.jar
+          $loader = Invoke-RestMethod 'https://accentaro.github.io/SabiCord/loader.json'
+          if ($loader.format -ne 1 -or $loader.moduleSha256 -cnotmatch '^[0-9a-f]{64}$' -or $loader.release -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw 'Invalid published loader metadata'
+          }
+          Invoke-WebRequest "https://accentaro.github.io/SabiCord/loaders/$($loader.moduleSha256).apk" -OutFile build/inputs/module.apk
+          "MODULE_SHA256=$($loader.moduleSha256)" >> $env:GITHUB_ENV
+          "LOADER_RELEASE=$($loader.release)" >> $env:GITHUB_ENV
+      - name: Build and verify release APK
+        env:
+          MANAGER_SIGNING_KEY_BASE64: ${{ secrets.MANAGER_SIGNING_KEY_BASE64 }}
+          MANAGER_SIGNING_PASSWORD: ${{ secrets.MANAGER_SIGNING_PASSWORD }}
+        run: |
+          $key = Join-Path $env:RUNNER_TEMP 'sabicord-manager.p12'
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:MANAGER_SIGNING_KEY_BASE64))
+            python build.py --sdk "$env:ANDROID_HOME" --java-home "$env:JAVA_HOME" --patcher build/inputs/lspatch.jar --module build/inputs/module.apk --work build/release --version "$env:MANAGER_VERSION" --version-code ([int]$env:GITHUB_RUN_NUMBER + 1) --keystore "$key" --module-sha256 "$env:MODULE_SHA256"
+            if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+            $badging = & "$env:ANDROID_HOME/build-tools/36.1.0/aapt2.exe" dump badging build/release/Sabicord-Manager.apk
+            if ($LASTEXITCODE -ne 0 -or $badging -match '^application-debuggable') { throw 'Invalid or debuggable release APK' }
+          } finally {
+            if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Force }
+          }
+      - name: Publish APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "Sabicord Manager $env:MANAGER_VERSION`n`nDownload Sabicord-Manager.apk and install it on Android 12 or newer.`n`nBundled loader: $env:LOADER_RELEASE ($env:MODULE_SHA256). Manager checks GitHub Pages for loader updates.`n`nThis production-signed APK cannot replace a differently signed QA manager. Uninstalling the QA manager can lose its Discord installation signing key; preserve it if you need to update those existing installations."
+          $notes | Set-Content -Encoding utf8 build/release-notes.txt
+          $prerelease = @()
+          if ($env:MANAGER_VERSION.Contains('-')) { $prerelease = @('--prerelease') }
+          gh release create "$env:GITHUB_REF_NAME" build/release/Sabicord-Manager.apk build/release/Sabicord-Manager.apk.sha256 --verify-tag --draft --title "Sabicord Manager $env:MANAGER_VERSION" --notes-file build/release-notes.txt @prerelease
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed; inspect any draft before retrying' }
+          gh release edit "$env:GITHUB_REF_NAME" --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the draft release' }

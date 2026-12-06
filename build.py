@@ -1,11 +1,13 @@
-"""Build the local Android Manager QA APK with a test-only Sabicord module."""
+"""Build Sabicord Manager for local QA or a signed release."""
 
 import argparse
 import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
+import xml.etree.ElementTree as ET
 from zipfile import ZIP_STORED, ZipFile
 
 
@@ -17,12 +19,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("sdk", "java-home", "patcher", "module", "work"):
         parser.add_argument(f"--{option}", type=Path, required=True)
+    parser.add_argument("--version", help="Build a non-debuggable release with this version")
+    parser.add_argument("--version-code", type=int)
+    parser.add_argument("--keystore", type=Path)
+    parser.add_argument("--key-alias", default="sabicord-manager")
+    parser.add_argument("--module-sha256")
     args = parser.parse_args()
+    if args.version:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", args.version):
+            parser.error("Invalid release version")
+        if args.version_code is None or not 2 <= args.version_code <= 2100000000:
+            parser.error("Release version code must be between 2 and 2100000000")
+        if args.keystore is None or not args.keystore.is_file() or not os.environ.get("MANAGER_SIGNING_PASSWORD"):
+            parser.error("Release signing requires --keystore and MANAGER_SIGNING_PASSWORD")
+        if not args.module_sha256 or not re.fullmatch(r"[0-9a-f]{64}", args.module_sha256):
+            parser.error("Release builds require --module-sha256 from published loader metadata")
+        if hashlib.sha256(args.module.read_bytes()).hexdigest() != args.module_sha256:
+            parser.error("Loader checksum mismatch")
+    elif args.version_code is not None or args.keystore is not None or args.module_sha256 is not None:
+        parser.error("Release options require --version")
     if hashlib.sha256(args.patcher.read_bytes()).hexdigest() != PATCHER_SHA256:
         parser.error("LSPatch JAR does not match the pinned build")
     with ZipFile(args.module) as loader:
         with ZipFile(io.BytesIO(loader.read("assets/sabicord/bundled.zip"))) as bundled:
-            if len(bundled.namelist()) != 12:
+            if args.version:
+                if not bundled.namelist() or bundled.testzip() is not None:
+                    parser.error("Published loader has an empty or damaged package bundle")
+            elif len(bundled.namelist()) != 12:
                 parser.error("Expected nine plugin and three theme packages in the QA loader")
 
     work = args.work.resolve()
@@ -39,6 +62,10 @@ def main():
 
     def run(*command):
         subprocess.run(command, env=env, check=True)
+
+    signer = sdk_tools / "lib/apksigner.jar"
+    if args.version:
+        run(java, "--enable-native-access=ALL-UNNAMED", "-jar", signer, "verify", args.module)
 
     classes = work / "classes"
     dex_out = work / "dex"
@@ -64,7 +91,17 @@ def main():
     resources = work / "resources.zip"
     aapt = sdk_tools / f"aapt2{suffix}"
     run(aapt, "compile", "--dir", ROOT / "res", "-o", resources)
-    run(aapt, "link", "-I", platform, "--manifest", ROOT / "AndroidManifest.xml", "-o", unsigned, resources)
+    manifest = ROOT / "AndroidManifest.xml"
+    if args.version:
+        android = "{http://schemas.android.com/apk/res/android}"
+        ET.register_namespace("android", android[1:-1])
+        document = ET.parse(manifest)
+        document.getroot().set(android + "versionName", args.version)
+        document.getroot().set(android + "versionCode", str(args.version_code))
+        document.getroot().find("application").set(android + "debuggable", "false")
+        manifest = work / "AndroidManifest.xml"
+        document.write(manifest, encoding="utf-8", xml_declaration=True)
+    run(aapt, "link", "-I", platform, "--manifest", manifest, "-o", unsigned, resources)
     with ZipFile(unsigned, "a", compression=ZIP_STORED) as archive, ZipFile(args.patcher) as patcher:
         for dex in sorted(dex_out.glob("classes*.dex")):
             archive.write(dex, dex.name)
@@ -74,17 +111,22 @@ def main():
         archive.write(args.module, "assets/module.apk")
 
     aligned = work / "aligned.apk"
-    output = work / "Sabicord-Manager-QA.apk"
+    output = work / ("Sabicord-Manager.apk" if args.version else "Sabicord-Manager-QA.apk")
     run(sdk_tools / f"zipalign{suffix}", "-P", "16", "4", unsigned, aligned)
     qa_key = work.parent / "manager-qa.p12"
-    if not qa_key.exists():
+    if not args.version and not qa_key.exists():
         run(keytool, "-genkeypair", "-keystore", qa_key, "-storetype", "PKCS12", "-storepass", "android",
             "-alias", "manager-qa", "-keyalg", "RSA", "-dname", "CN=Sabicord Manager QA", "-validity", "365")
-    signer = sdk_tools / "lib/apksigner.jar"
-    run(java, "--enable-native-access=ALL-UNNAMED", "-jar", signer, "sign", "--ks", qa_key,
-        "--ks-pass", "pass:android", "--out", output, aligned)
+    signing = ["--ks", args.keystore, "--ks-key-alias", args.key_alias,
+        "--ks-pass", "env:MANAGER_SIGNING_PASSWORD", "--key-pass", "env:MANAGER_SIGNING_PASSWORD"] if args.version else [
+        "--ks", qa_key, "--ks-pass", "pass:android"]
+    run(java, "--enable-native-access=ALL-UNNAMED", "-jar", signer, "sign", *signing, "--out", output, aligned)
     run(java, "--enable-native-access=ALL-UNNAMED", "-jar", signer, "verify", output)
-    print(f"{output}\nSHA-256 {hashlib.sha256(output.read_bytes()).hexdigest()}")
+    run(sdk_tools / f"zipalign{suffix}", "-c", "-P", "16", "4", output)
+    digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    if args.version:
+        output.with_suffix(".apk.sha256").write_text(f"{digest}  {output.name}\n", encoding="utf-8")
+    print(f"{output}\nSHA-256 {digest}")
 
 
 if __name__ == "__main__":
