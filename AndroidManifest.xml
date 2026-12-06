@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.sabicord.manager" android:versionCode="1" android:versionName="0.1.0-qa">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <package android:name="com.discord" />
+        <package android:name="app.sabicord.client" />
+        <package android:name="com.discord.phoenix" />
+    </queries>
+    <application android:label="Sabicord Manager" android:icon="@drawable/phoenix" android:theme="@android:style/Theme.Material.NoActionBar"
+        android:allowBackup="false" android:debuggable="true">
+        <activity android:name=".ManagerActivity" android:exported="true" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".ManagerActivity$InstallResult" android:exported="false" />
+    </application>
+</manifest>

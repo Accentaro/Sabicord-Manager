@@ -1,0 +1,8 @@
+/build/
+__pycache__/
+*.apk
+*.dex
+*.class
+*.p12
+*.jks
+.local/
