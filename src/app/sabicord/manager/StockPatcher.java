@@ -192,8 +192,9 @@ final class StockPatcher {
                         if (in == null) throw new IOException("Cannot read the selected APK.");
                         copy(in, out, APK_LIMIT);
                     }
-                } else if (Files.size(input) > APK_LIMIT) {
-                    throw new IOException("APK exceeds the size limit.");
+                } else {
+                    if (Files.size(input) > APK_LIMIT) throw new IOException("APK exceeds the size limit.");
+                    input = Files.copy(input, work.resolve("input-" + i + ".apk"));
                 }
                 String name = count == 1 ? "base.apk" : any ? null : SPLITS.get(digest(input));
                 if (any && count > 1) {
