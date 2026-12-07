@@ -112,21 +112,45 @@ final class PhoenixAccess {
             if ((offset & 0x02000000) != 0) offset -= 0x04000000;
             int reached = at - 4 + (offset << 2);
             if (reached < 0 || reached + WINDOW * 4 > size) continue;
-            if (stateFunction(library, reached)) found.add(reached);
+            if (stateFunction(library, reached, size)) found.add(reached);
         }
     }
 
-    /** The callee answers 2 where its state checks short-circuit and otherwise falls through to the grant lookup. */
-    private static boolean stateFunction(ByteBuffer library, int at) {
-        boolean comparedTwo = false, comparedNegativeOne = false, returnedTwo = false;
+    /**
+     * The callee answers 2 where its state checks short-circuit and otherwise falls through to the grant lookup.
+     * Newer clients add state checks, so the refusal is reached through the comparisons' branches, not by position.
+     */
+    private static boolean stateFunction(ByteBuffer library, int at, int size) {
+        boolean comparedTwo = false, comparedNegativeOne = false;
         for (int i = 0; i < WINDOW; i++) {
             int word = library.getInt(at + i * 4);
             if ((word & COMPARE) == COMPARE_TWO) comparedTwo = true;
             else if ((word & COMPARE) == COMPARE_NEGATIVE_ONE) comparedNegativeOne = true;
-            else if (word == MOV_ZERO_TWO && i + 1 < WINDOW && library.getInt(at + i * 4 + 4) == RETURN)
-                returnedTwo = true;
         }
-        return comparedTwo && comparedNegativeOne && returnedTwo;
+        if (!comparedTwo || !comparedNegativeOne) return false;
+        for (int i = 0; i < WINDOW; i++) {
+            int word = library.getInt(at + i * 4);
+            if (refuses(library, at + i * 4, size) || refuses(library, branchTarget(word, at + i * 4), size))
+                return true;
+        }
+        return false;
+    }
+
+    /** Whether the branch target is the {@code mov w0, #2; ret} refusal. */
+    private static boolean refuses(ByteBuffer library, int at, int size) {
+        return at >= 0 && at + 8 <= size && library.getInt(at) == MOV_ZERO_TWO && library.getInt(at + 4) == RETURN;
+    }
+
+    /** Where a conditional branch word at {@code pc} goes, or -1 when it is not one. */
+    private static int branchTarget(int word, int pc) {
+        int bits;
+        if ((word & 0xff000010) == 0x54000000) bits = 19;
+        else if ((word & 0x7e000000) == 0x34000000) bits = 19;
+        else if ((word & 0x7e000000) == 0x36000000) bits = 14;
+        else return -1;
+        int offset = (word >> 5) & ((1 << bits) - 1);
+        if ((offset & (1 << (bits - 1))) != 0) offset -= 1 << bits;
+        return pc + (offset << 2);
     }
 
     /** {@code cmp al, 1; sete al} (or {@code cmp eax, 1}) directly after the call. */
